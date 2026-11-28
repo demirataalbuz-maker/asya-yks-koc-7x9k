@@ -2122,6 +2122,17 @@ function attachCanvasEvents(canvas, target) {
   };
   canvas.addEventListener("pointerup", endDraw);
   canvas.addEventListener("pointercancel", endDraw);
+
+  // iPadOS Safari'de kalem/avuç kenara kayınca mavi metin seçimi, büyüteç ve sayfa çekmesini tamamen engelle
+  const blockSafariTouch = (e) => {
+    if (target === "q" && !PENCIL.drawOnQuestion) return;
+    e.preventDefault();
+    try {
+      window.getSelection?.()?.removeAllRanges?.();
+    } catch {}
+  };
+  canvas.addEventListener("touchstart", blockSafariTouch, { passive: false });
+  canvas.addEventListener("touchmove", blockSafariTouch, { passive: false });
 }
 
 function bindPencilCanvasesOnce() {
@@ -2129,6 +2140,11 @@ function bindPencilCanvasesOnce() {
   PENCIL.boundCanvases = true;
   attachCanvasEvents(document.getElementById("pencil-pad-canvas"), "pad");
   attachCanvasEvents(document.getElementById("pencil-q-canvas"), "q");
+  const overlay = document.getElementById("pencil-solver-overlay");
+  if (overlay) {
+    overlay.addEventListener("selectstart", (e) => e.preventDefault());
+    overlay.addEventListener("contextmenu", (e) => e.preventDefault());
+  }
   window.addEventListener("resize", () => {
     if (!document.getElementById("pencil-solver-overlay")?.classList.contains("hidden")) {
       resizeAndRedrawPencilCanvases();

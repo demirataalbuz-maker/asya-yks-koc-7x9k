@@ -1638,6 +1638,21 @@ a,
   width: 100vw;
   overflow: hidden;
   overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.pencil-overlay * {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+
+.pencil-overlay ::selection {
+  background: transparent;
 }
 
 .pencil-overlay.hidden {
