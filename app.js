@@ -10,6 +10,26 @@ let MOCK_ANSWERS = {};
 let MOCK_TIMER_INTERVAL = null;
 let MOCK_ELAPSED_SECONDS = 0;
 
+let ACTIVE_TAB = "dashboard";
+const TAB_DIRTY = {
+  dashboard: true,
+  daily: true,
+  scores: true,
+  reminders: true,
+  mock: true,
+  bank: true,
+  reports: true,
+};
+const PENDING_MATH_ELS = new Set();
+
+window.onKatexReady = function () {
+  if (!window.renderMathInElement) return;
+  PENDING_MATH_ELS.forEach((el) => {
+    if (document.contains(el)) renderMath(el);
+  });
+  PENDING_MATH_ELS.clear();
+};
+
 document.addEventListener("DOMContentLoaded", async () => {
   setupNavigation();
   setupDropzoneAndPaste();
@@ -17,7 +37,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     await window.asyaWaitForUnlock();
   }
   await loadTopics();
-  await refreshAll();
+  // İlk açılışta SADECE görünür Ana Sayfa'yı yükle — gizli 175 soruyu + KaTeX'i bloklama!
+  TAB_DIRTY.dashboard = false;
+  await loadDashboard();
 });
 
 function setupNavigation() {
@@ -26,7 +48,20 @@ function setupNavigation() {
   });
 }
 
+function loadTabByName(tabName) {
+  TAB_DIRTY[tabName] = false;
+  if (tabName === "dashboard") return loadDashboard();
+  if (tabName === "daily") return loadDailyHub();
+  if (tabName === "scores") return loadScores();
+  if (tabName === "reminders") return loadReminders();
+  if (tabName === "mock") return loadMockExams();
+  if (tabName === "bank") return loadQuestions();
+  if (tabName === "reports") return loadReports();
+  return Promise.resolve();
+}
+
 function switchTab(tabName) {
+  ACTIVE_TAB = tabName;
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
   });
@@ -34,25 +69,22 @@ function switchTab(tabName) {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
 
-  if (tabName === "dashboard") loadDashboard();
-  if (tabName === "daily") loadDailyHub();
-  if (tabName === "scores") loadScores();
-  if (tabName === "reminders") loadReminders();
-  if (tabName === "mock") loadMockExams();
-  if (tabName === "bank") loadQuestions();
-  if (tabName === "reports") loadReports();
+  // İlk açılışta veya veri değiştiyse (dirty) hemen yükle; temizse anında göster
+  if (TAB_DIRTY[tabName] || tabName === "dashboard" || tabName === "daily" || tabName === "reports") {
+    loadTabByName(tabName);
+  }
 }
 
 async function refreshAll() {
-  await Promise.all([
-    loadDashboard(),
-    loadDailyHub(),
-    loadScores(),
-    loadReminders(),
-    loadQuestions(),
-    loadMockExams(),
-    loadReports(),
-  ]);
+  Object.keys(TAB_DIRTY).forEach((k) => {
+    TAB_DIRTY[k] = true;
+  });
+  const tasks = [loadDashboard()];
+  TAB_DIRTY.dashboard = false;
+  if (ACTIVE_TAB && ACTIVE_TAB !== "dashboard") {
+    tasks.push(loadTabByName(ACTIVE_TAB));
+  }
+  await Promise.all(tasks);
 }
 
 function uploadUrl(filename) {
@@ -111,7 +143,8 @@ function showToast(msg) {
 }
 
 function renderMath(el) {
-  if (window.renderMathInElement && el) {
+  if (!el) return;
+  if (window.renderMathInElement) {
     window.renderMathInElement(el, {
       delimiters: [
         { left: "$$", right: "$$", display: true },
@@ -119,6 +152,8 @@ function renderMath(el) {
       ],
       throwOnError: false,
     });
+  } else {
+    PENDING_MATH_ELS.add(el);
   }
 }
 
@@ -202,6 +237,10 @@ async function loadDashboard() {
     const rc = s.reported_open_count || 0;
     repBadge.textContent = rc;
     repBadge.style.display = rc > 0 ? "" : "none";
+  }
+  const remBadge = document.getElementById("nav-rem-badge");
+  if (remBadge && typeof s.unmastered_reminders === "number") {
+    remBadge.textContent = s.unmastered_reminders;
   }
 
   const todayWrap = document.getElementById("dash-today-missions");
@@ -1013,29 +1052,16 @@ function closeMockRunner() {
 
 /* ---------- Aktif Soru Havuzu ---------- */
 
-async function loadQuestions() {
-  const params = new URLSearchParams({
-    exam_type: document.getElementById("filter-exam").value,
-    subject: document.getElementById("filter-subject").value,
-    mistake_type: document.getElementById("filter-mistake").value,
-    search: document.getElementById("filter-search").value,
-  });
+let BANK_QUESTIONS_CACHE = [];
+let BANK_RENDERED_COUNT = 0;
+const BANK_PAGE_SIZE = 24;
 
-  const data = await apiFetch(`/api/questions?${params.toString()}`);
-  const grid = document.getElementById("questions-grid");
-
-  if (!data.questions.length) {
-    grid.innerHTML = `<div class="card"><p class="muted">Aktif havuzda soru yok. "+ Yeni Soru Ekle" ile veya fotoları bana atarak ekleyebilirsin.</p></div>`;
-    return;
-  }
-
-  grid.innerHTML = data.questions
-    .map(
-      (q) => `
+function buildQuestionCardHtml(q) {
+  return `
       <div class="q-card">
         ${
           q.image_filename
-            ? `<img src="${uploadUrl(q.image_filename)}" alt="Soru" onclick="openLightbox(this.src)" />`
+            ? `<img loading="lazy" src="${uploadUrl(q.image_filename)}" alt="Soru" onclick="openLightbox(this.src)" />`
             : q.svg_markup
             ? `<div style="padding:10px;background:#ffffff;border-bottom:1px solid var(--border);height:190px;display:flex;align-items:center;justify-content:center;overflow:hidden;">
                  <div style="max-width:100%;max-height:170px;width:100%;display:flex;justify-content:center;">${q.svg_markup}</div>
@@ -1060,10 +1086,57 @@ async function loadQuestions() {
             <button class="btn btn-sm btn-ghost text-rose" onclick="deleteQuestion(${q.id})">Sil</button>
           </div>
         </div>
-      </div>`
-    )
-    .join("");
-  renderMath(grid);
+      </div>`;
+}
+
+function renderMoreBankQuestions() {
+  const grid = document.getElementById("questions-grid");
+  if (!grid) return;
+  const oldMore = document.getElementById("bank-load-more-wrap");
+  if (oldMore) oldMore.remove();
+
+  const slice = BANK_QUESTIONS_CACHE.slice(BANK_RENDERED_COUNT, BANK_RENDERED_COUNT + BANK_PAGE_SIZE);
+  if (!slice.length) return;
+
+  const wrapper = document.createElement("div");
+  wrapper.style.display = "contents";
+  wrapper.innerHTML = slice.map(buildQuestionCardHtml).join("");
+  grid.appendChild(wrapper);
+  BANK_RENDERED_COUNT += slice.length;
+  renderMath(wrapper);
+
+  const rem = BANK_QUESTIONS_CACHE.length - BANK_RENDERED_COUNT;
+  if (rem > 0) {
+    const moreWrap = document.createElement("div");
+    moreWrap.id = "bank-load-more-wrap";
+    moreWrap.style.cssText = "grid-column:1 / -1;text-align:center;padding:12px 0 4px;";
+    moreWrap.innerHTML = `<button class="btn btn-secondary" onclick="renderMoreBankQuestions()">⬇️ Daha Fazla Göster (${rem} soru daha)</button>`;
+    grid.appendChild(moreWrap);
+  }
+}
+
+async function loadQuestions() {
+  const params = new URLSearchParams({
+    exam_type: document.getElementById("filter-exam").value,
+    subject: document.getElementById("filter-subject").value,
+    mistake_type: document.getElementById("filter-mistake").value,
+    search: document.getElementById("filter-search").value,
+  });
+
+  const data = await apiFetch(`/api/questions?${params.toString()}`);
+  const grid = document.getElementById("questions-grid");
+
+  if (!data.questions.length) {
+    BANK_QUESTIONS_CACHE = [];
+    BANK_RENDERED_COUNT = 0;
+    grid.innerHTML = `<div class="card"><p class="muted">Aktif havuzda soru yok. "+ Yeni Soru Ekle" ile veya fotoları bana atarak ekleyebilirsin.</p></div>`;
+    return;
+  }
+
+  BANK_QUESTIONS_CACHE = data.questions;
+  BANK_RENDERED_COUNT = 0;
+  grid.innerHTML = "";
+  renderMoreBankQuestions();
 }
 
 async function deleteQuestion(id) {

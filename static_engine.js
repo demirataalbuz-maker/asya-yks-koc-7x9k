@@ -12,6 +12,10 @@
 (function () {
   const STORAGE_KEY = "asya_yks_ipad_state_v1";
   const SAVED_PWD_KEY = "asya_yks_saved_pwd_v1";
+  const CACHED_KEY_KEY = "asya_yks_cached_aes_v1";
+
+  let _cachedState = null;
+  let _questionById = null;
 
   function b64ToBytes(b64) {
     const bin = atob(b64);
@@ -20,7 +24,76 @@
     return out;
   }
 
-  async function decryptBundle(encObj, password) {
+  function bytesToB64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function parseBinaryBundle(buf) {
+    const u8 = new Uint8Array(buf);
+    if (u8.length < 38 || u8[0] !== 65 || u8[1] !== 89 || u8[2] !== 75 || u8[3] !== 83) {
+      throw new Error("Invalid binary bundle header");
+    }
+    const dv = new DataView(buf);
+    const flags = u8[5];
+    const iterations = dv.getUint32(6, false);
+    const salt = u8.subarray(10, 26);
+    const iv = u8.subarray(26, 38);
+    const ct = u8.subarray(38);
+    return {
+      isGzip: Boolean(flags & 1),
+      iterations,
+      salt,
+      saltB64: bytesToB64(salt),
+      iv,
+      ct,
+    };
+  }
+
+  async function gunzipBytes(u8) {
+    const ds = new DecompressionStream("gzip");
+    const stream = new Blob([u8]).stream().pipeThrough(ds);
+    return await new Response(stream).arrayBuffer();
+  }
+
+  async function decodePlainBuffer(plainBuf, isGzip) {
+    const finalBuf = isGzip ? await gunzipBytes(new Uint8Array(plainBuf)) : plainBuf;
+    return JSON.parse(new TextDecoder().decode(finalBuf));
+  }
+
+  function hydrateStaticData(data) {
+    const qMap = new Map();
+    for (const q of data.questions || []) {
+      qMap.set(Number(q.id), q);
+    }
+    _questionById = qMap;
+    // Kompakt (tekilleştirilmiş) mission item'larını ana questions listesinden anında doldur
+    for (const m of data.missions || []) {
+      m.items = (m.items || []).map((it) => {
+        if (it.question_text !== undefined || it.question_id == null) return it;
+        const q = qMap.get(Number(it.question_id));
+        if (!q) return it;
+        return {
+          ...it,
+          exam_type: q.exam_type,
+          subject: q.subject,
+          topic: q.topic,
+          mistake_type: q.mistake_type,
+          question_text: q.question_text,
+          options: q.options || {},
+          svg_markup: q.svg_markup || "",
+          image_filename: q.image_filename || "",
+          correct_answer: q.correct_answer || "",
+          solution: q.solution || "",
+          exam_name: q.exam_name || "",
+        };
+      });
+    }
+    return data;
+  }
+
+  async function deriveAesKey(password, saltBytes, iterations, extractable) {
     const enc = new TextEncoder();
     const keyMat = await crypto.subtle.importKey(
       "raw",
@@ -29,28 +102,69 @@
       false,
       ["deriveKey"]
     );
-    const aesKey = await crypto.subtle.deriveKey(
+    return crypto.subtle.deriveKey(
       {
         name: "PBKDF2",
-        salt: b64ToBytes(encObj.salt),
-        iterations: encObj.iterations || 150000,
+        salt: saltBytes,
+        iterations: iterations || 30000,
         hash: "SHA-256",
       },
       keyMat,
       { name: "AES-GCM", length: 256 },
-      false,
+      Boolean(extractable),
       ["decrypt"]
     );
+  }
+
+  async function tryDecryptWithCachedKey(bundle) {
+    try {
+      const raw = localStorage.getItem(CACHED_KEY_KEY);
+      if (!raw) return null;
+      const cached = JSON.parse(raw);
+      if (!cached || cached.salt !== bundle.saltB64 || !cached.key) return null;
+      const aesKey = await crypto.subtle.importKey(
+        "raw",
+        b64ToBytes(cached.key),
+        { name: "AES-GCM" },
+        false,
+        ["decrypt"]
+      );
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: bundle.iv },
+        aesKey,
+        bundle.ct
+      );
+      return await decodePlainBuffer(plainBuf, bundle.isGzip);
+    } catch {
+      try {
+        localStorage.removeItem(CACHED_KEY_KEY);
+      } catch {}
+      return null;
+    }
+  }
+
+  async function decryptBundle(bundle, password, cacheKeyForSalt) {
+    const aesKey = await deriveAesKey(password, bundle.salt, bundle.iterations, cacheKeyForSalt);
     const plainBuf = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: b64ToBytes(encObj.iv) },
+      { name: "AES-GCM", iv: bundle.iv },
       aesKey,
-      b64ToBytes(encObj.ct)
+      bundle.ct
     );
-    return JSON.parse(new TextDecoder().decode(plainBuf));
+    const data = await decodePlainBuffer(plainBuf, bundle.isGzip);
+    if (cacheKeyForSalt) {
+      try {
+        const rawKey = new Uint8Array(await crypto.subtle.exportKey("raw", aesKey));
+        localStorage.setItem(CACHED_KEY_KEY, JSON.stringify({ salt: bundle.saltB64, key: bytesToB64(rawKey) }));
+      } catch {}
+    }
+    return data;
   }
 
   window.asyaLockApp = function () {
-    localStorage.removeItem(SAVED_PWD_KEY);
+    try {
+      localStorage.removeItem(SAVED_PWD_KEY);
+      localStorage.removeItem(CACHED_KEY_KEY);
+    } catch {}
     location.reload();
   };
 
@@ -81,21 +195,27 @@
       throw new Error("WebCrypto subtle unavailable");
     }
 
-    // Veri paketini hemen arka planda indirmeye başla (submit listener'ı BLOKLAMADAN!)
-    const dataPromise = fetch("data.enc.json?v=6", { cache: "no-store" })
-      .then((resp) => {
+    // Modern iPadOS/tarayıcıda ~357 KB gzip+binary paket, eski iPadOS (<16.4) için raw binary yedek.
+    // <head> içinde t=0ms'de başlatılan prefetch promise varsa direkt onu kullan (0 çift indirme!).
+    const ver = encodeURIComponent(window.ASYA_DATA_VER || "v7");
+    const hasDecomp = typeof DecompressionStream === "function";
+    const binUrl = hasDecomp ? `data.enc.bin?v=${ver}` : `data.enc.raw.bin?v=${ver}`;
+    const rawBufPromise =
+      window.__ASYA_DATA_PROMISE ||
+      fetch(binUrl, { cache: "force-cache" }).then((resp) => {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        return resp.json();
+        return resp.arrayBuffer();
       });
+    const dataPromise = rawBufPromise.then((buf) => parseBinaryBundle(buf));
 
-    async function tryDecryptWithFallback(encObj, rawPwd) {
+    async function tryDecryptWithFallback(bundle, rawPwd, shouldCache) {
       const candidates = [rawPwd];
       const lower = rawPwd.toLowerCase();
       if (lower !== rawPwd) candidates.push(lower);
       let lastErr;
       for (const cand of candidates) {
         try {
-          return { data: await decryptBundle(encObj, cand), usedPwd: cand };
+          return { data: await decryptBundle(bundle, cand, shouldCache), usedPwd: cand };
         } catch (err) {
           lastErr = err;
         }
@@ -109,7 +229,7 @@
       const finish = (data) => {
         if (resolved) return;
         resolved = true;
-        window.ASYA_STATIC_DATA = data;
+        window.ASYA_STATIC_DATA = hydrateStaticData(data);
         if (lockEl) lockEl.classList.add("hidden");
         injectLockButton();
         resolve();
@@ -119,15 +239,16 @@
         e.preventDefault();
         const pwd = (inputEl.value || "").trim();
         if (!pwd) return;
+        const shouldRemember = !rememberEl || rememberEl.checked;
         if (btnEl) {
           btnEl.disabled = true;
           btnEl.textContent = "🔓 Açılıyor...";
         }
         if (errEl) errEl.classList.add("hidden");
         try {
-          const encObj = await dataPromise;
-          const { data, usedPwd } = await tryDecryptWithFallback(encObj, pwd);
-          if (!rememberEl || rememberEl.checked) {
+          const bundle = await dataPromise;
+          const { data, usedPwd } = await tryDecryptWithFallback(bundle, pwd, shouldRemember);
+          if (shouldRemember) {
             try {
               localStorage.setItem(SAVED_PWD_KEY, usedPwd);
             } catch {}
@@ -153,7 +274,7 @@
         }
       });
 
-      // Kayıtlı şifre varsa veri indiğinde sessizce otomatik aç
+      // Kayıtlı şifre varsa önbellekteki AES anahtarıyla 0 ms PBKDF2 beklemeden anında aç!
       const saved = (() => {
         try {
           return localStorage.getItem(SAVED_PWD_KEY);
@@ -162,15 +283,27 @@
         }
       })();
       if (saved) {
-        if (btnEl) btnEl.textContent = "⏳ Otomatik açılıyor...";
+        if (btnEl) {
+          btnEl.disabled = true;
+          btnEl.textContent = "⚡ Hızlı açılıyor...";
+        }
         dataPromise
-          .then((encObj) => tryDecryptWithFallback(encObj, saved))
-          .then(({ data }) => finish(data))
+          .then(async (bundle) => {
+            const fast = await tryDecryptWithCachedKey(bundle);
+            if (fast) return fast;
+            const { data } = await tryDecryptWithFallback(bundle, saved, true);
+            return data;
+          })
+          .then((data) => finish(data))
           .catch(() => {
             try {
               localStorage.removeItem(SAVED_PWD_KEY);
+              localStorage.removeItem(CACHED_KEY_KEY);
             } catch {}
-            if (!resolved && btnEl) btnEl.textContent = "🔓 Giriş Yap";
+            if (!resolved && btnEl) {
+              btnEl.disabled = false;
+              btnEl.textContent = "🔓 Giriş Yap";
+            }
             if (lockEl) lockEl.classList.remove("hidden");
           });
       } else {
@@ -381,6 +514,7 @@
   }
 
   function loadState() {
+    if (_cachedState) return _cachedState;
     const base = {
       clearedQuestionIds: [],
       deletedQuestionIds: [],
@@ -403,15 +537,21 @@
     };
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return base;
+      if (!raw) {
+        _cachedState = base;
+        return _cachedState;
+      }
       const parsed = JSON.parse(raw);
-      return { ...base, ...parsed };
+      _cachedState = { ...base, ...parsed };
+      return _cachedState;
     } catch {
-      return base;
+      _cachedState = base;
+      return _cachedState;
     }
   }
 
   function saveState(st) {
+    _cachedState = st;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(st));
     } catch (e) {
@@ -809,6 +949,7 @@
             (m.title.startsWith("Bugünün") || m.title.startsWith("Bonus"))
         ) || null;
       const openReportsCnt = getMergedReports(st).filter((r) => r.status === "open").length;
+      const unmasteredRemCnt = getMergedReminders(st).filter((r) => !r.mastered).length;
       const sbCfg = Boolean(seed.supabase?.url && seed.supabase?.anon_key);
 
       return {
@@ -818,6 +959,7 @@
           ayt_total: aytTotal,
           cleared_total: clearedFromSeed + clearedExtra,
           reported_open_count: openReportsCnt,
+          unmastered_reminders: unmasteredRemCnt,
           average_topic_score: avgScore,
           exam_counts: examCounts,
           total_expected_questions: totalExpectedAll,
